@@ -1,0 +1,170 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  EnvSentinel PoC - S3 upload -> EventBridge rule (filename filter) -> Lambda regex
+  secret scanner -> findings printed to CloudWatch Logs.
+
+Parameters:
+  ExistingRoleArn:
+    Type: String
+    Default: ""
+    Description: >
+      Leave empty on a normal AWS account (the stack creates its own role).
+      On AWS Academy Learner Lab you can't create IAM roles - paste the LabRole ARN here.
+
+Conditions:
+  CreateRole: !Equals [!Ref ExistingRoleArn, ""]
+
+Resources:
+  # 1. Where files land. EventBridge delivery must be switched on explicitly.
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      NotificationConfiguration:
+        EventBridgeConfiguration:
+          EventBridgeEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # 2. Lambda permissions: write logs + read objects from this bucket only.
+  ScannerRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: read-upload-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "${UploadBucket.Arn}/*"
+
+  # 3. The scanner. Code is inline so the whole PoC is one file / one deploy.
+  #    (Inline code limit is 4096 chars - keep it small.)
+  ScannerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !If [CreateRole, !GetAtt ScannerRole.Arn, !Ref ExistingRoleArn]
+      Code:
+        ZipFile: |
+          import re, json, boto3
+          from urllib.parse import unquote_plus
+
+          s3 = boto3.client("s3")
+          MAX_BYTES = 1_000_000  # PoC: skip anything over 1 MB
+
+          RULES = {
+              "AWS access key ID": r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+              "AWS secret key": r"(?i)aws_secret_access_key\s*[=:]\s*['\"]?[A-Za-z0-9/+=]{40}",
+              "GitHub token": r"\bgh[pousr]_[A-Za-z0-9]{36,}\b",
+              "Private key": r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----",
+              "Slack token": r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+              "Stripe live key": r"\bsk_live_[0-9A-Za-z]{24,}",
+              "Google API key": r"\bAIza[0-9A-Za-z_\-]{35}\b",
+              "JWT": r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+              "Generic secret assignment": r"(?i)(?:password|passwd|pwd|secret|api_?key|token)\s*[=:]\s*['\"]?[^\s'\"#]{8,}",
+          }
+          COMPILED = {name: re.compile(p) for name, p in RULES.items()}
+
+          def mask(s):
+              return s[:4] + "*" * max(len(s) - 4, 0) if len(s) > 4 else "****"
+
+          def scan(text):
+              findings = []
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for name, rx in COMPILED.items():
+                      for m in rx.finditer(line):
+                          findings.append({"line": lineno, "type": name, "match": mask(m.group(0))})
+              return findings
+
+          def fetch(bucket, key):
+              try:
+                  return s3.get_object(Bucket=bucket, Key=key)
+              except s3.exceptions.NoSuchKey:
+                  return s3.get_object(Bucket=bucket, Key=unquote_plus(key))
+
+          def handler(event, context):
+              d = event["detail"]
+              bucket, key = d["bucket"]["name"], d["object"]["key"]
+              size = d["object"].get("size", 0)
+              if size > MAX_BYTES:
+                  print(f"SKIPPED s3://{bucket}/{key} ({size} bytes > limit)")
+                  return {"status": "skipped"}
+              body = fetch(bucket, key)["Body"].read().decode("utf-8", errors="replace")
+              findings = scan(body)
+              if findings:
+                  print(f"LEAK DETECTED in s3://{bucket}/{key} - {len(findings)} finding(s)")
+                  for f in findings:
+                      print(f"  line {f['line']}: {f['type']} -> {f['match']}")
+              else:
+                  print(f"CLEAN s3://{bucket}/{key}")
+              result = {"bucket": bucket, "key": key, "findings": findings}
+              print(json.dumps(result))
+              return result
+
+  # Pre-create the log group so `aws logs tail` works before the first run.
+  ScannerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ScannerFunction}"
+      RetentionInDays: 7
+
+  # 4. The rule: only "Object Created" in OUR bucket, only filenames that can hold secrets.
+  UploadRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Forward uploads of config/code-like files to the secret scanner
+      State: ENABLED
+      EventPattern:
+        source: [aws.s3]
+        detail-type: [Object Created]
+        detail:
+          bucket:
+            name: [!Ref UploadBucket]
+          object:
+            key:
+              - suffix: .env
+              - suffix: .txt
+              - suffix: .py
+              - suffix: .js
+              - suffix: .json
+              - suffix: .yml
+              - suffix: .yaml
+              - suffix: .cfg
+              - suffix: .ini
+              - suffix: .pem
+      Targets:
+        - Id: scanner
+          Arn: !GetAtt ScannerFunction.Arn
+
+  # 5. Let EventBridge (this rule only) invoke the Lambda.
+  RuleInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ScannerFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt UploadRule.Arn
+
+Outputs:
+  BucketName:
+    Value: !Ref UploadBucket
+  FunctionName:
+    Value: !Ref ScannerFunction
+  LogGroup:
+    Value: !Ref ScannerLogGroup
